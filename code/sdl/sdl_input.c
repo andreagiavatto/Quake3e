@@ -29,6 +29,20 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "../client/client.h"
 #include "sdl_glw.h"
 
+#ifdef __APPLE__
+// Mouse acceleration needs to be disabled
+#define MACOS_X_ACCELERATION_HACK
+// Cursor needs hack to hide
+#define MACOS_X_CURSOR_HACK
+#endif
+
+#ifdef MACOS_X_ACCELERATION_HACK
+#include <IOKit/IOTypes.h>
+#include <IOKit/hidsystem/IOHIDLib.h>
+#include <IOKit/hidsystem/IOHIDParameter.h>
+#include <IOKit/hidsystem/event_status_driver.h>
+#endif
+
 static cvar_t *in_keyboardDebug;
 static cvar_t *in_forceCharset;
 
@@ -41,6 +55,11 @@ static qboolean mouseAvailable = qfalse;
 static qboolean mouseActive = qfalse;
 
 static cvar_t *in_mouse;
+
+#ifdef MACOS_X_ACCELERATION_HACK
+static cvar_t *in_disablemacosxmouseaccel = NULL;
+static double originalMouseSpeed = -1.0;
+#endif
 
 #ifdef USE_JOYSTICK
 static cvar_t *in_joystick;
@@ -374,6 +393,35 @@ static keyNum_t IN_TranslateSDLToQ3Key( SDL_Keysym *keysym, qboolean down )
 }
 
 
+#ifdef MACOS_X_ACCELERATION_HACK
+/*
+===============
+IN_GetIOHandle
+===============
+*/
+static io_connect_t IN_GetIOHandle(void) // mac os x mouse accel hack
+{
+	io_connect_t iohandle = MACH_PORT_NULL;
+	kern_return_t status;
+	io_service_t iohidsystem = MACH_PORT_NULL;
+	mach_port_t masterport;
+
+	status = IOMasterPort(MACH_PORT_NULL, &masterport);
+	if(status != KERN_SUCCESS)
+		return 0;
+
+	iohidsystem = IORegistryEntryFromPath(masterport, kIOServicePlane ":/IOResources/IOHIDSystem");
+	if(!iohidsystem)
+		return 0;
+
+	status = IOServiceOpen(iohidsystem, mach_task_self(), kIOHIDParamConnectType, &iohandle);
+	IOObjectRelease(iohidsystem);
+
+	return iohandle;
+}
+#endif
+
+
 /*
 ===============
 IN_GobbleMotionEvents
@@ -406,6 +454,41 @@ static void IN_ActivateMouse( void )
 {
 	if ( !mouseAvailable )
 		return;
+
+	#ifdef MACOS_X_ACCELERATION_HACK
+	if (!mouseActive) // mac os x mouse accel hack
+	{
+		// Save the status of mouse acceleration
+		originalMouseSpeed = -1.0; // in case of error
+		if(in_disablemacosxmouseaccel->integer)
+		{
+			io_connect_t mouseDev = IN_GetIOHandle();
+			if(mouseDev != 0)
+			{
+				if(IOHIDGetAccelerationWithKey(mouseDev, CFSTR(kIOHIDMouseAccelerationType), &originalMouseSpeed) == kIOReturnSuccess)
+				{
+					Com_Printf("previous mouse acceleration: %f\n", originalMouseSpeed);
+					if(IOHIDSetAccelerationWithKey(mouseDev, CFSTR(kIOHIDMouseAccelerationType), -1.0) != kIOReturnSuccess)
+					{
+						Com_Printf("Could not disable mouse acceleration (failed at IOHIDSetAccelerationWithKey).\n");
+						Cvar_Set ("in_disablemacosxmouseaccel", 0);
+					}
+				}
+				else
+				{
+					Com_Printf("Could not disable mouse acceleration (failed at IOHIDGetAccelerationWithKey).\n");
+					Cvar_Set ("in_disablemacosxmouseaccel", 0);
+				}
+				IOServiceClose(mouseDev);
+			}
+			else
+			{
+				Com_Printf("Could not disable mouse acceleration (failed at IO_GetIOHandle).\n");
+				Cvar_Set ("in_disablemacosxmouseaccel", 0);
+			}
+		}
+	}
+	#endif
 
 	if ( !mouseActive )
 	{
@@ -456,6 +539,25 @@ static void IN_DeactivateMouse( void )
 
 	if ( !mouseAvailable )
 		return;
+
+	#ifdef MACOS_X_ACCELERATION_HACK
+	if (mouseActive) // mac os x mouse accel hack
+	{
+		if(originalMouseSpeed != -1.0)
+		{
+			io_connect_t mouseDev = IN_GetIOHandle();
+			if(mouseDev != 0)
+			{
+				Com_Printf("restoring mouse acceleration to: %f\n", originalMouseSpeed);
+				if(IOHIDSetAccelerationWithKey(mouseDev, CFSTR(kIOHIDMouseAccelerationType), originalMouseSpeed) != kIOReturnSuccess)
+					Com_Printf("Could not re-enable mouse acceleration (failed at IOHIDSetAccelerationWithKey).\n");
+				IOServiceClose(mouseDev);
+			}
+			else
+				Com_Printf("Could not re-enable mouse acceleration (failed at IO_GetIOHandle).\n");
+		}
+	}
+	#endif
 
 	if ( mouseActive )
 	{
@@ -579,7 +681,8 @@ static void IN_InitJoystick( void )
 	// Print list and build cvar to allow ui to select joystick.
 	for (i = 0; i < total; i++)
 	{
-		Q_strcat(buf, sizeof(buf), SDL_JoystickNameForIndex(i));
+		const char *joyName = SDL_JoystickNameForIndex(i);
+		Q_strcat(buf, sizeof(buf), joyName ? joyName : "");
 		Q_strcat(buf, sizeof(buf), "\n");
 	}
 
@@ -589,6 +692,7 @@ static void IN_InitJoystick( void )
 	if( !in_joystick->integer ) {
 		Com_DPrintf( "Joystick is not active.\n" );
 		SDL_QuitSubSystem(SDL_INIT_GAMECONTROLLER);
+		SDL_QuitSubSystem(SDL_INIT_JOYSTICK);
 		return;
 	}
 
@@ -772,12 +876,18 @@ static void IN_GamepadMove( void )
 		int oldAxis = stick_state.oldaaxes[i];
 
 		// Smoothly ramp from dead zone to maximum value
-		float f = ((float)abs(axis) / 32767.0f - in_joystickThreshold->value) / (1.0f - in_joystickThreshold->value);
+		{
+			float thresh = in_joystickThreshold->value;
+			float f;
+			if (thresh < 0.0f) thresh = 0.0f;
+			if (thresh >= 0.999f) thresh = 0.999f;
+			f = ((float)abs(axis) / 32767.0f - thresh) / (1.0f - thresh);
 
-		if (f < 0.0f)
-			f = 0.0f;
+			if (f < 0.0f)
+				f = 0.0f;
 
-		axis = (int)(32767 * ((axis < 0) ? -f : f));
+			axis = (int)(32767 * ((axis < 0) ? -f : f));
+		}
 
 		if (axis != oldAxis)
 		{
@@ -1039,15 +1149,15 @@ static void IN_JoyMove( void )
 		}
 		else
 		{
-			if (total > 16) total = 16;
+			if (total > 8) total = 8;
 			for (i = 0; i < total; i++)
 			{
 				Sint16 axis = SDL_JoystickGetAxis(stick, i);
 				float f = ( (float) axis ) / 32767.0f;
 				if( f < -in_joystickThreshold->value ) {
-					axes |= ( 1 << ( i * 2 ) );
+					axes |= ( 1u << ( i * 2 ) );
 				} else if( f > in_joystickThreshold->value ) {
-					axes |= ( 1 << ( ( i * 2 ) + 1 ) );
+					axes |= ( 1u << ( ( i * 2 ) + 1 ) );
 				}
 			}
 		}
@@ -1206,20 +1316,23 @@ void HandleEvents( void )
 						int utf32 = 0;
 
 						if( ( *c & 0x80 ) == 0 )
-							utf32 = *c++;
+							utf32 = (unsigned char)*c++;
 						else if( ( *c & 0xE0 ) == 0xC0 ) // 110x xxxx
 						{
+							if ( !c[1] ) break;
 							utf32 |= ( *c++ & 0x1F ) << 6;
 							utf32 |= ( *c++ & 0x3F );
 						}
 						else if( ( *c & 0xF0 ) == 0xE0 ) // 1110 xxxx
 						{
+							if ( !c[1] || !c[2] ) break;
 							utf32 |= ( *c++ & 0x0F ) << 12;
 							utf32 |= ( *c++ & 0x3F ) << 6;
 							utf32 |= ( *c++ & 0x3F );
 						}
 						else if( ( *c & 0xF8 ) == 0xF0 ) // 1111 0xxx
 						{
+							if ( !c[1] || !c[2] || !c[3] ) break;
 							utf32 |= ( *c++ & 0x07 ) << 18;
 							utf32 |= ( *c++ & 0x3F ) << 12;
 							utf32 |= ( *c++ & 0x3F ) << 6;
@@ -1421,10 +1534,14 @@ void IN_Init( void )
 	in_mouse = Cvar_Get( "in_mouse", "1", CVAR_ARCHIVE );
 	Cvar_CheckRange( in_mouse, "-1", "1", CV_INTEGER );
 	Cvar_SetDescription( in_mouse,
-		"Mouse data input source:\n" \
-		"  0 - disable mouse input\n" \
-		"  1 - di/raw mouse\n" \
-		" -1 - win32 mouse" );
+		"SDL mouse motion:\n"
+		"  0 - disable mouse motion\n"
+		"  1 - use relative mouse mode\n"
+		" -1 - use mouse motion without relative mouse mode" );
+
+#ifdef MACOS_X_ACCELERATION_HACK
+	in_disablemacosxmouseaccel = Cvar_Get( "in_disablemacosxmouseaccel", "1", CVAR_ARCHIVE );
+#endif
 
 #ifdef USE_JOYSTICK
 	in_joystick = Cvar_Get( "in_joystick", "0", CVAR_ARCHIVE|CVAR_LATCH );

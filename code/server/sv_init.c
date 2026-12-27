@@ -350,11 +350,14 @@ static void SV_ChangeMaxClients( void ) {
 
 	oldClients = Hunk_AllocateTempMemory( count * sizeof(client_t) );
 	// copy the clients to hunk memory
-	for ( i = 0; i < count; i++ ) {
-		if ( svs.clients[i].state >= CS_CONNECTED ) {
+	for ( i = 0; i < sv.maxclients; i++ ) {
+		if ( i < count && svs.clients[i].state >= CS_CONNECTED ) {
 			oldClients[i] = svs.clients[i];
 		} else {
-			Com_Memset(&oldClients[i], 0, sizeof(client_t));
+			SV_FreeClient( &svs.clients[i] );
+			if ( i < count ) {
+				Com_Memset(&oldClients[i], 0, sizeof(client_t));
+			}
 		}
 	}
 
@@ -368,6 +371,9 @@ static void SV_ChangeMaxClients( void ) {
 	for ( i = 0; i < count; i++ ) {
 		if ( oldClients[i].state >= CS_CONNECTED ) {
 			svs.clients[i] = oldClients[i];
+			if ( !svs.clients[i].netchan_start_queue ) {
+				svs.clients[i].netchan_end_queue = &svs.clients[i].netchan_start_queue;
+			}
 		}
 	}
 
@@ -414,6 +420,10 @@ void SV_SpawnServer( const char *mapname, qboolean killBots ) {
 	int			checksum;
 	qboolean	isBot;
 	const char	*p;
+#ifndef DEDICATED
+	qboolean	clientLoading;
+#endif
+	void		*buf;
 
 	// shut down the existing game if it is running
 	SV_ShutdownGameProgs();
@@ -426,14 +436,16 @@ void SV_SpawnServer( const char *mapname, qboolean killBots ) {
 #ifndef DEDICATED
 	// if not running a dedicated server CL_MapLoading will connect the client to the server
 	// also print some status stuff
-	CL_MapLoading();
+	clientLoading = CL_MapLoading();
 
 	// make sure all the client stuff is unloaded
 	CL_ShutdownAll();
 #endif
 
-	// clear the whole hunk because we're (re)loading the server
-	Hunk_Clear();
+	// clear server-side hunk
+	Hunk_Clear( h_high );
+
+	FS_ResetLoadStack();
 
 	// clear collision map data
 	CM_ClearMap();
@@ -441,8 +453,7 @@ void SV_SpawnServer( const char *mapname, qboolean killBots ) {
 	// timescale can be updated before SV_Frame() and cause division-by-zero in SV_RateMsec()
 	Cvar_CheckRange( com_timescale, "0.001", NULL, CV_FLOAT );
 
-	// Restart renderer?
-	// CL_StartHunkUsers( );
+	Hunk_AllocPreference( h_high );
 
 	// init client structures and svs.numSnapshotEntities
 	if ( !Cvar_VariableIntegerValue( "sv_running" ) ) {
@@ -525,7 +536,16 @@ void SV_SpawnServer( const char *mapname, qboolean killBots ) {
 	FS_Restart( sv.checksumFeed );
 
 	Sys_SetStatus( "Loading map %s", mapname );
-	CM_LoadMap( va( "maps/%s.bsp", mapname ), qfalse, &checksum );
+
+	buf = CM_LoadMap( va( "maps/%s.bsp", mapname ), qfalse, &checksum );
+#ifndef DEDICATED
+	if ( !clientLoading )
+#endif
+	{
+		// release BSP data immediately on dedicated runs
+		Hunk_FreeTempMemory( buf );
+		buf = NULL;
+	}
 
 	// set serverinfo visible name
 	Cvar_Set( "mapname", mapname );
@@ -679,7 +699,20 @@ void SV_SpawnServer( const char *mapname, qboolean killBots ) {
 	// send a heartbeat now so the master will get up to date info
 	SV_Heartbeat_f();
 
-	Hunk_SetMark();
+#ifndef DEDICATED
+	if ( clientLoading && FS_LoadStack() == 1 ) {
+		// move temp cached BSP data to the current permanent (high) side
+		// because all further client allocations will go on a low side
+		Hunk_MoveTempMemory( h_high );
+	} else {
+		// some erroneous case
+		if ( buf != NULL ) {
+			Hunk_FreeTempMemory( buf );
+		}
+	}
+#endif
+
+	Hunk_SetMark( h_high );
 
 	Com_Printf ("-----------------------------------\n");
 
@@ -844,19 +877,25 @@ static void SV_FinalMessage( const char *message ) {
 	int			i, j;
 	client_t	*cl;
 
+	for ( i = 0, cl = svs.clients; i < sv.maxclients; i++, cl++ ) {
+		if ( cl->state >= CS_CONNECTED && cl->netchan.remoteAddress.type != NA_LOOPBACK ) {
+			SV_SendServerCommand( cl, "print \"%s\n\"\n", message );
+			SV_SendServerCommand( cl, "disconnect \"%s\"", message );
+		}
+	}
+
 	// send it twice, ignoring rate
 	for ( j = 0 ; j < 2 ; j++ ) {
 		for ( i = 0, cl = svs.clients; i < sv.maxclients; i++, cl++) {
-			if (cl->state >= CS_CONNECTED ) {
-				// don't send a disconnect to a local client
-				if ( cl->netchan.remoteAddress.type != NA_LOOPBACK ) {
-					SV_SendServerCommand( cl, "print \"%s\n\"\n", message );
-					SV_SendServerCommand( cl, "disconnect \"%s\"", message );
-				}
+			if ( cl->state >= CS_CONNECTED ) {
+				clientState_t prevState = cl->state;
 				// force a snapshot to be sent
 				cl->lastSnapshotTime = svs.time - 9999; // generate a snapshot immediately
 				cl->state = CS_ZOMBIE; // skip delta generation
 				SV_SendClientSnapshot( cl );
+				if ( j == 0 ) {
+					cl->state = prevState;
+				}
 			}
 		}
 	}
@@ -926,6 +965,8 @@ void SV_Shutdown( const char *finalmsg ) {
 	if ( sv_killserver->integer != 2 )
 		CL_Disconnect( qfalse );
 #endif
+
+	Hunk_Clear( h_high );
 
 	// clean some server cvars
 	Cvar_Set( "sv_referencedPaks", "" );

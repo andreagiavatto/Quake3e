@@ -31,7 +31,7 @@ ifeq ($(COMPILE_PLATFORM),mingw32)
 endif
 
 BUILD_CLIENT     = 1
-BUILD_SERVER     = 1
+BUILD_SERVER     = 0
 
 USE_SDL          = 1
 USE_CURL         = 1
@@ -43,14 +43,14 @@ USE_SYSTEM_OGG    = 0
 USE_SYSTEM_VORBIS = 0
 
 USE_VULKAN       = 1
-USE_OPENGL       = 1
+USE_OPENGL       = 0
 USE_OPENGL2      = 0
-USE_OPENGL_API   = 1
+USE_OPENGL_API   = 0
 USE_VULKAN_API   = 1
 USE_RENDERER_DLOPEN = 1
 
 # valid options: opengl, vulkan, opengl2
-RENDERER_DEFAULT = opengl
+RENDERER_DEFAULT = vulkan
 
 CNAME            = quake3e
 DNAME            = quake3e.ded
@@ -506,11 +506,11 @@ ifeq ($(COMPILE_PLATFORM),darwin)
 
   ifeq ($(ARCH),x86_64)
     BASE_CFLAGS += -arch x86_64
-    LDFLAGS += -arch x86_64
+    LDFLAGS += -arch x86_64 -F/System/Library/Frameworks -framework IOKit -framework CoreFoundation
   endif
   ifeq ($(ARCH),aarch64)
     BASE_CFLAGS += -arch arm64
-    LDFLAGS += -arch arm64
+    LDFLAGS += -arch arm64 -F/System/Library/Frameworks -framework IOKit -framework CoreFoundation
   endif
 
   ifeq ($(USE_LOCAL_HEADERS),1)
@@ -1522,6 +1522,11 @@ install: release
 		fi \
 	done
 
+ifeq ($(PLATFORM),darwin)
+app: release
+	./make-macosx-app.sh release $(ARCH)
+endif
+
 clean: clean-debug clean-release
 
 clean2:
@@ -1550,6 +1555,6 @@ ifneq ($(strip $(D_FILES)),)
  include $(D_FILES)
 endif
 
-.PHONY: all clean clean2 clean-debug clean-release copyfiles \
+.PHONY: all app clean clean2 clean-debug clean-release copyfiles \
 	debug default dist distclean makedirs release \
 	targets tools toolsclean
