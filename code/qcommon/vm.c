@@ -495,7 +495,7 @@ static void VM_LoadSymbols( vm_t *vm ) {
 			break;
 		}
 		chars = strlen( token );
-		sym = Hunk_Alloc( sizeof( *sym ) + chars, h_high );
+		sym = Hunk_Alloc( sizeof( *sym ) + chars, h_current );
 		*prev = sym;
 		prev = &sym->next;
 		sym->next = NULL;
@@ -695,7 +695,7 @@ static char *VM_ValidateHeader( vmHeader_t *header, uint32_t fileSize )
 	}
 
 	// truncated
-	if ( fileSize < sizeof( vmHeader_t ) && LittleLong( header->vmMagic ) != VM_MAGIC_VER2 ) {
+	if ( fileSize < sizeof( vmHeader_t ) && LittleLong( header->vmMagic ) == VM_MAGIC_VER2 ) {
 		sprintf( errMsg, "truncated image header (%i bytes long)", fileSize );
 		return errMsg;
 	}
@@ -863,7 +863,7 @@ static vmHeader_t *VM_LoadQVM( vm_t *vm, qboolean alloc ) {
 
 	if ( alloc ) {
 		// allocate zero filled space for initialized and uninitialized data
-		vm->dataBase = Hunk_Alloc( dataAlloc, h_high );
+		vm->dataBase = Hunk_Alloc( dataAlloc, h_current );
 		vm->dataMask = dataLength - 1;
 		vm->dataAlloc = dataAlloc;
 	} else {
@@ -893,7 +893,7 @@ static vmHeader_t *VM_LoadQVM( vm_t *vm, qboolean alloc ) {
 		Com_Printf( "Loading %d jump table targets\n", vm->numJumpTableTargets );
 
 		if ( alloc ) {
-			vm->jumpTableTargets = (int32_t *) Hunk_Alloc( header->jtrgLength, h_high );
+			vm->jumpTableTargets = (int32_t *) Hunk_Alloc( header->jtrgLength, h_current );
 		} else {
 			if ( vm->numJumpTableTargets != previousNumJumpTableTargets ) {
 				VM_Free( vm );
@@ -924,7 +924,7 @@ static vmHeader_t *VM_LoadQVM( vm_t *vm, qboolean alloc ) {
 		vm->numJumpTableTargets = length >> 2;
 		Com_Printf( "Loading %d external jump table targets\n", vm->numJumpTableTargets );
 		if ( alloc == qtrue ) {
-			vm->jumpTableTargets = (int32_t *) Hunk_Alloc( length, h_high );
+			vm->jumpTableTargets = (int32_t *) Hunk_Alloc( length, h_current );
 		} else {
 			Com_Memset( vm->jumpTableTargets, 0, length );
 		}
@@ -1276,18 +1276,26 @@ const char *VM_CheckInstructions( instruction_t *buf,
 		opStack += m;
 		if ( m >= 0 ) {
 			// do some FPU type promotion for more efficient loads
-			if ( ci->fpu && ci->op != OP_CVIF ) {
+			if ( ci->fpu && ci->op != OP_CVIF && opStackPtr[ opStack / 4 ] ) {
 				opStackPtr[ opStack / 4 ]->fpu = 1;
 			}
 			opStackPtr[ opStack >> 2 ] = ci;
 		} else {
 			if ( ci->fpu ) {
 				if ( m <= -8 ) {
-					opStackPtr[ opStack / 4 + 1 ]->fpu = 1;
-					opStackPtr[ opStack / 4 + 2 ]->fpu = 1;
+					if ( opStackPtr[ opStack / 4 + 1 ] ) {
+						opStackPtr[ opStack / 4 + 1 ]->fpu = 1;
+					}
+					if ( opStackPtr[ opStack / 4 + 2 ] ) {
+						opStackPtr[ opStack / 4 + 2 ]->fpu = 1;
+					}
 				} else {
-					opStackPtr[ opStack / 4 + 0 ]->fpu = 1;
-					opStackPtr[ opStack / 4 + 1 ]->fpu = 1;
+					if ( opStackPtr[ opStack / 4 + 0 ] ) {
+						opStackPtr[ opStack / 4 + 0 ]->fpu = 1;
+					}
+					if ( opStackPtr[ opStack / 4 + 1 ] ) {
+						opStackPtr[ opStack / 4 + 1 ]->fpu = 1;
+					}
 				}
 			} else {
 				if ( m <= -8 ) {
@@ -1546,7 +1554,7 @@ const char *VM_CheckInstructions( instruction_t *buf,
 
 		if ( ci->op == OP_STORE4 || ci->op == OP_STORE2 || ci->op == OP_STORE1 ) {
 			instruction_t *x = opStackPtr[ opStack / 4 + 1 ];
-			if ( x->op == OP_CONST || x->op == OP_LOCAL ) {
+			if ( x && ( x->op == OP_CONST || x->op == OP_LOCAL ) ) {
 				if ( safe_address( x, proc, dataLength ) ) {
 					ci->safe = 1;
 					safe_stores++;
@@ -1565,19 +1573,19 @@ const char *VM_CheckInstructions( instruction_t *buf,
 			instruction_t *dst = opStackPtr[ opStack / 4 + 1 ];
 			int safe = 0;
 			v = ci->value;
-			if ( v >= dataLength ) {
+			if ( v < 0 || v >= dataLength ) {
 				sprintf( errBuf, "bad count %i for block copy at %i", v, i - 1 );
 				return errBuf;
 			}
-			if ( src->op == OP_LOCAL || src->op == OP_CONST ) {
+			if ( src && ( src->op == OP_LOCAL || src->op == OP_CONST ) ) {
 				if ( !safe_address( src, proc, dataLength ) ) {
-					sprintf( errBuf, "bad src for block copy at %i", (int)(dst - buf) );
+					sprintf( errBuf, "bad src for block copy at %i", (int)(src - buf) );
 					return errBuf;
 				}
 				src->safe = 1;
 				safe++;
 			}
-			if ( dst->op == OP_LOCAL || dst->op == OP_CONST ) {
+			if ( dst && ( dst->op == OP_LOCAL || dst->op == OP_CONST ) ) {
 				if ( !safe_address( dst, proc, dataLength ) ) {
 					sprintf( errBuf, "bad dst for block copy at %i", (int)(dst - buf) );
 					return errBuf;
@@ -1894,7 +1902,7 @@ vm_t *VM_Create( vmIndex_t index, syscall_t systemCalls, dllSyscall_t dllSyscall
 
 	// allocate space for the jump targets, which will be filled in by the compile/prep functions
 	vm->instructionCount = header->instructionCount;
-	//vm->instructionPointers = Hunk_Alloc(vm->instructionCount * sizeof(*vm->instructionPointers), h_high);
+	//vm->instructionPointers = Hunk_Alloc(vm->instructionCount * sizeof(*vm->instructionPointers), h_current );
 	vm->instructionPointers = NULL;
 
 	// copy or compile the instructions
@@ -2053,7 +2061,7 @@ intptr_t QDECL VM_Call( vm_t *vm, int nargs, int callnum, ... )
 	if ( vm->entryPoint )
 	{
 		//rcg010207 -  see dissertation at top of VM_DllSyscall() in this file.
-		int32_t args[MAX_VMMAIN_CALL_ARGS-1];
+		int32_t args[MAX_VMMAIN_CALL_ARGS-1] = { 0 };
 		va_list ap;
 		va_start( ap, callnum );
 		for ( i = 0; i < nargs; i++ ) {

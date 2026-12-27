@@ -743,6 +743,7 @@ qboolean FS_CompareZipChecksum( const char *zipfile );
 int		FS_GetZipChecksum( const char *zipfile );
 
 int		FS_LoadStack( void );
+void	FS_ResetLoadStack( void );
 
 int		FS_GetFileList(  const char *path, const char *extension, char *listbuf, int bufsize );
 
@@ -851,6 +852,7 @@ void FS_PureServerSetLoadedPaks( const char *pakSums, const char *pakNames );
 qboolean FS_IsPureChecksum( int sum );
 
 qboolean FS_InvalidGameDir( const char *gamedir );
+qboolean FS_CheckDirTraversal( const char *checkdir );
 qboolean FS_idPak( const char *pak, const char *base, int numPaks );
 qboolean FS_ComparePaks( char *neededpaks, int len, qboolean dlstring );
 
@@ -888,8 +890,10 @@ qboolean FS_CreatePath( const char *ospath );
 
 // AVI pipes
 
-fileHandle_t FS_PipeOpenWrite( const char *cmd, const char *filename );
+#ifndef _WIN32
+fileHandle_t FS_PipeOpenWrite( const char **argv, const char *filename );
 void FS_PipeClose( fileHandle_t f );
+#endif
 
 
 /*
@@ -1134,15 +1138,18 @@ int Z_FreeTags( memtag_t tag );
 int Z_AvailableMemory( void );
 void Z_LogHeap( void );
 
-void Hunk_Clear( void );
-void Hunk_ClearToMark( void );
-void Hunk_SetMark( void );
-qboolean Hunk_CheckMark( void );
+void Hunk_Clear( ha_pref preference );
+void Hunk_ClearToMark( ha_pref preference );
+void Hunk_SetMark( ha_pref preference );
+qboolean Hunk_CheckMark( ha_pref preference );
 void Hunk_ClearTempMemory( void );
 void *Hunk_AllocateTempMemory( size_t size );
 void Hunk_FreeTempMemory( void *buf );
 int	Hunk_MemoryRemaining( void );
-void Hunk_Log( void);
+void Hunk_Log( void );
+int  Hunk_GetTempMemory( void **buf );
+void *Hunk_MoveTempMemory( ha_pref preference );
+void Hunk_AllocPreference( ha_pref preference );
 
 unsigned int Com_TouchMemory( void );
 
@@ -1181,7 +1188,7 @@ void CL_PacketEvent( const netadr_t *from, msg_t *msg );
 
 void CL_ConsolePrint( const char *text );
 
-void CL_MapLoading( void );
+qboolean CL_MapLoading( void );
 // do a screen update before starting to load a map
 // when the server is going to load a new map, the entire hunk
 // will be cleared, so the client must shutdown cgame, ui, and
@@ -1197,9 +1204,6 @@ void CL_CDDialog( void );
 
 void CL_ShutdownAll( void );
 // shutdown all the client stuff
-
-void CL_ClearMemory( void );
-// clear memory
 
 void CL_FlushMemory( void );
 // dump all memory on an error
@@ -1336,6 +1340,7 @@ const char *Sys_Pwd( void );
 const char *Sys_DefaultBasePath( void );
 const char *Sys_DefaultHomePath( void );
 const char *Sys_SteamPath( void );
+const char *Sys_GogPath( void );
 
 #ifdef __APPLE__
 char    *Sys_DefaultAppPath( void );

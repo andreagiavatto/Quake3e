@@ -430,7 +430,7 @@ static void CL_EmitPacketEntities( clSnapshot_t *from, clSnapshot_t *to, msg_t *
 		if ( newindex >= to->numEntities ) {
 			newnum = MAX_GENTITIES+1;
 		} else {
-			newent = &cl.parseEntities[(to->parseEntitiesNum + newindex) % MAX_PARSE_ENTITIES];
+			newent = &cl.parseEntities[(to->parseEntitiesNum + newindex) & (MAX_PARSE_ENTITIES - 1)];
 			newnum = newent->number;
 		}
 
@@ -479,7 +479,7 @@ CL_WriteSnapshot
 static void CL_WriteSnapshot( void ) {
 
 	static	clSnapshot_t saved_snap;
-	static entityState_t saved_ents[ MAX_SNAPSHOT_ENTITIES ];
+	static entityState_t saved_ents[ MAX_GENTITIES ];
 
 	clSnapshot_t *snap, *oldSnap;
 	byte	bufData[ MAX_MSGLEN_BUF ];
@@ -533,11 +533,20 @@ static void CL_WriteSnapshot( void ) {
 	FS_Write( msg.data, msg.cursize, clc.recordfile );
 
 	// save last sent state so if there any need - we can skip any further incoming messages
-	for ( i = 0; i < snap->numEntities; i++ )
-		saved_ents[ i ] = cl.parseEntities[ (snap->parseEntitiesNum + i) % MAX_PARSE_ENTITIES ];
+	{
+		int numSaved = snap->numEntities;
+		if ( numSaved < 0 ) {
+			numSaved = 0;
+		} else if ( numSaved > (int)ARRAY_LEN( saved_ents ) ) {
+			numSaved = ARRAY_LEN( saved_ents );
+		}
+		for ( i = 0; i < numSaved; i++ )
+			saved_ents[ i ] = cl.parseEntities[ (snap->parseEntitiesNum + i) & (MAX_PARSE_ENTITIES - 1) ];
 
-	saved_snap = *snap;
-	saved_snap.parseEntitiesNum = 0;
+		saved_snap = *snap;
+		saved_snap.numEntities = numSaved;
+		saved_snap.parseEntitiesNum = 0;
+	}
 
 	clc.demoMessageSequence++;
 	clc.demoDeltaNum = 1;
@@ -578,7 +587,11 @@ static void CL_Record_f( void ) {
 	}
 
 	// sync 0 doesn't prevent recording, so not forcing it off .. everyone does g_sync 1 ; record ; g_sync 0 ..
-	if ( NET_IsLocalAddress( &clc.serverAddress ) && !Cvar_VariableIntegerValue( "g_synchronousClients" ) ) {
+	if ( NET_IsLocalAddress( &clc.serverAddress ) &&
+		!Cvar_VariableIntegerValue( "g_synchronousClients" ) &&
+		// Don't nag if we're simply recording everything automatically.
+		!cl_autoRecordDemo->integer )
+	{
 		Com_Printf (S_COLOR_YELLOW "WARNING: You should set 'g_synchronousClients 1' for smoother demo recording\n");
 	}
 
@@ -906,11 +919,12 @@ static void CL_PlayDemo_f( void ) {
 	FS_FCloseFile( hFile );
 	hFile = FS_INVALID_HANDLE;
 
+	CL_Disconnect( qtrue );
+
 	// make sure a local server is killed
 	// 2 means don't force disconnect of local client
 	Cvar_Set( "sv_killserver", "2" );
-
-	CL_Disconnect( qtrue );
+	SV_Frame( 0 );
 
 	// clc.demofile will be closed during CL_Disconnect so reopen it
 	if ( FS_FOpenFileRead( name, &clc.demofile, qtrue ) == -1 )
@@ -982,12 +996,30 @@ static void CL_NextDemo( void ) {
 /*
 =====================
 CL_ShutdownVMs
+
+Called by CL_Shutdown(), Cl_ShutdownAll(), vid_restart code,
+
+right before CL_ShutdownRef() so it is safe to clean hunk
 =====================
 */
 static void CL_ShutdownVMs( void )
 {
+	// clear and mute all sounds until next registration
+	S_DisableSounds();
+
 	CL_ShutdownCGame();
 	CL_ShutdownUI();
+
+	// there is no valid gamestate to record at this stage but do this
+	// after CGAME/UI shutdown to let it finish own auto recording/renaming stuff
+	if ( clc.demorecording )
+		CL_StopRecord_f();
+
+	// no cine conusmers at this stage
+	CIN_CloseAllVideos();
+
+	// clear all the client data on the hunk
+	Hunk_Clear( h_low );
 }
 
 
@@ -1003,9 +1035,6 @@ void CL_ShutdownAll( void ) {
 #ifdef USE_CURL
 	CL_cURL_Shutdown();
 #endif
-
-	// clear and mute all sounds until next registration
-	S_DisableSounds();
 
 	// shutdown VMs
 	CL_ShutdownVMs();
@@ -1028,25 +1057,6 @@ void CL_ShutdownAll( void ) {
 
 /*
 =================
-CL_ClearMemory
-=================
-*/
-void CL_ClearMemory( void ) {
-	// if not running a server clear the whole hunk
-	if ( !com_sv_running->integer ) {
-		// clear the whole hunk
-		Hunk_Clear();
-		// clear collision map data
-		CM_ClearMap();
-	} else {
-		// clear all the client data on the hunk
-		Hunk_ClearToMark();
-	}
-}
-
-
-/*
-=================
 CL_FlushMemory
 
 Called by CL_Disconnect_f, CL_DownloadsComplete
@@ -1057,8 +1067,6 @@ void CL_FlushMemory( void ) {
 
 	// shutdown all the client stuff
 	CL_ShutdownAll();
-
-	CL_ClearMemory();
 
 	CL_StartHunkUsers();
 }
@@ -1073,15 +1081,15 @@ screen to let the user know about it, then dump all client
 memory on the hunk from cgame, ui, and renderer
 =====================
 */
-void CL_MapLoading( void ) {
+qboolean CL_MapLoading( void ) {
 	if ( com_dedicated->integer ) {
 		cls.state = CA_DISCONNECTED;
 		Key_SetCatcher( KEYCATCH_CONSOLE );
-		return;
+		return qfalse;
 	}
 
 	if ( !com_cl_running->integer ) {
-		return;
+		return qfalse;
 	}
 
 	Con_Close();
@@ -1110,6 +1118,8 @@ void CL_MapLoading( void ) {
 		// we don't need a challenge on the localhost
 		CL_CheckForResend();
 	}
+
+	return qtrue;
 }
 
 
@@ -1211,11 +1221,6 @@ qboolean CL_Disconnect( qboolean showMainMenu ) {
 
 	cl_disconnecting = qtrue;
 
-	// Stop demo recording
-	if ( clc.demorecording ) {
-		CL_StopRecord_f();
-	}
-
 	// Stop demo playback
 	if ( clc.demofile != FS_INVALID_HANDLE ) {
 		FS_FCloseFile( clc.demofile );
@@ -1241,6 +1246,11 @@ qboolean CL_Disconnect( qboolean showMainMenu ) {
 	if ( cgvm ) {
 		// do that right after we rendered last video frame
 		CL_ShutdownCGame();
+	}
+
+	// Stop demo recording
+	if ( clc.demorecording ) {
+		CL_StopRecord_f();
 	}
 
 	SCR_StopCinematic();
@@ -1732,10 +1742,20 @@ static void CL_Rcon_f( void ) {
 	// we may need to quote password if it contains spaces
 	sp = strchr( rcon_client_password->string, ' ' );
 
-	len = Com_sprintf( message+4, sizeof( message )-4,
-		sp ? "rcon \"%s\" %s" : "rcon %s %s",
-		rcon_client_password->string,
-		Cmd_Cmd() + 5 ) + 4 + 1; // including OOB marker and '\0'
+	{
+		const char *cmdArgs = "";
+		if ( Cmd_Argc() >= 2 ) {
+			const char *p = Com_SkipCharset( Cmd_Cmd(), " \t" );
+			cmdArgs = Com_SkipTokens( p, 1, " \t" );
+			if ( cmdArgs == p ) {
+				cmdArgs = "";
+			}
+		}
+		len = Com_sprintf( message+4, sizeof( message )-4,
+			sp ? "rcon \"%s\" %s" : "rcon %s %s",
+			rcon_client_password->string,
+			cmdArgs ) + 4 + 1; // including OOB marker and '\0'
+	}
 
 	NET_SendPacket( NS_CLIENT, len, message, &rcon_address );
 }
@@ -1787,12 +1807,6 @@ static void CL_Vid_Restart( refShutdownCode_t shutdownCode ) {
 	if ( CL_VideoRecording() )
 		CL_CloseAVI( qfalse );
 
-	if ( clc.demorecording )
-		CL_StopRecord_f();
-
-	// clear and mute all sounds until next registration
-	S_DisableSounds();
-
 	// shutdown VMs
 	CL_ShutdownVMs();
 
@@ -1813,8 +1827,6 @@ static void CL_Vid_Restart( refShutdownCode_t shutdownCode ) {
 
 	// unpause so the cgame definitely gets a snapshot and renders a frame
 	Cvar_Set( "cl_paused", "0" );
-
-	CL_ClearMemory();
 
 	// startup all the client stuff
 	CL_StartHunkUsers();
@@ -3161,7 +3173,7 @@ static void CL_ShutdownRef( refShutdownCode_t code ) {
 #endif
 
 	// clear and mute all sounds until next registration
-	// S_DisableSounds();
+	// S_DisableSounds(); // -> already done in CL_ShutdownVMs()
 
 	if ( code >= REF_DESTROY_WINDOW ) { // +REF_UNLOAD_DLL
 		// shutdown sound system before renderer
@@ -3265,6 +3277,9 @@ void CL_StartHunkUsers( void ) {
 		}
 	}
 
+	// client data goes on low side of the hunk
+	Hunk_AllocPreference( h_low );
+
 	if ( !cls.rendererStarted ) {
 		cls.rendererStarted = qtrue;
 		CL_InitRenderer();
@@ -3349,6 +3364,34 @@ static void CL_SetScaling( float factor, int captureWidth, int captureHeight ) {
 }
 
 
+#ifdef USE_RENDERER_DLOPEN
+/*
+============
+CL_LoadRendererLib
+============
+*/
+static void *CL_LoadRendererLib( const char *dllName ) {
+	void *lib = NULL;
+	const char *ospath;
+
+#ifdef __APPLE__
+	const char *appPath = Sys_DefaultAppPath();
+	if ( appPath && appPath[0] ) {
+		ospath = FS_BuildOSPath( appPath, dllName, NULL );
+		lib = Sys_LoadLibrary( ospath );
+	}
+	if ( !lib )
+#endif
+	{
+		ospath = FS_BuildOSPath( Sys_DefaultBasePath(), dllName, NULL );
+		lib = Sys_LoadLibrary( ospath );
+	}
+
+	return lib;
+}
+#endif
+
+
 /*
 ============
 CL_InitRef
@@ -3359,7 +3402,7 @@ static void CL_InitRef( void ) {
 	refexport_t	*ret;
 #ifdef USE_RENDERER_DLOPEN
 	GetRefAPI_t		GetRefAPI;
-	char			dllName[ MAX_OSPATH ], *ospath;
+	char			dllName[ MAX_OSPATH ];
 #endif
 
 	CL_InitGLimp_Cvars();
@@ -3375,14 +3418,12 @@ static void CL_InitRef( void ) {
 #endif
 
 	Com_sprintf( dllName, sizeof( dllName ), RENDERER_PREFIX "_%s_" REND_ARCH_STRING DLL_EXT, cl_renderer->string );
-	ospath = FS_BuildOSPath( Sys_DefaultBasePath(), dllName, NULL );
-	rendererLib = Sys_LoadLibrary( ospath );
+	rendererLib = CL_LoadRendererLib( dllName );
 	if ( !rendererLib )
 	{
 		Cvar_ForceReset( "cl_renderer" );
 		Com_sprintf( dllName, sizeof( dllName ), RENDERER_PREFIX "_%s_" REND_ARCH_STRING DLL_EXT, cl_renderer->string );
-		ospath = FS_BuildOSPath( Sys_DefaultBasePath(), dllName, NULL );
-		rendererLib = Sys_LoadLibrary( ospath );
+		rendererLib = CL_LoadRendererLib( dllName );
 		if ( !rendererLib )
 		{
 			Com_Error( ERR_FATAL, "Failed to load renderer %s", dllName );
@@ -3420,6 +3461,7 @@ static void CL_InitRef( void ) {
 #endif
 	rimp.Hunk_AllocateTempMemory = Hunk_AllocateTempMemory;
 	rimp.Hunk_FreeTempMemory = Hunk_FreeTempMemory;
+	rimp.Hunk_GetTempMemory = Hunk_GetTempMemory;
 
 	rimp.CM_ClusterPVS = CM_ClusterPVS;
 	rimp.CM_DrawDebugSurface = CM_DrawDebugSurface;
@@ -3545,11 +3587,6 @@ static void CL_Video_f( void )
 		char *e;
 		ext = "mp4"; // default pipe extension
 
-		if ( !CL_ValidatePipeFormat( cl_aviPipeFormat->string ) ) {
-			Com_Printf( S_COLOR_ERROR "Invalid video-pipe format: %s\n", cl_aviPipeFormat->string );
-			return;
-		}
-
 		// search for an extension after '|' char, pipe format will be cut at this point
 		Q_strncpyz( pipeFormat, cl_aviPipeFormat->string, sizeof( pipeFormat ) );
 		e = strchr( pipeFormat, '|' );
@@ -3571,6 +3608,11 @@ static void CL_Video_f( void )
 				}
 				e[len + 1] = '\0';
 			}
+		}
+
+		if ( !CL_ValidatePipeFormat( pipeFormat ) ) {
+			Com_Printf( S_COLOR_ERROR "Invalid video-pipe format: %s\n", pipeFormat );
+			return;
 		}
 	} else {
 		ext = "avi";
@@ -4103,9 +4145,6 @@ void CL_Shutdown( const char *finalmsg, qboolean quit ) {
 
 	noGameRestart = quit;
 	CL_Disconnect( qfalse );
-
-	// clear and mute all sounds until next registration
-	S_DisableSounds();
 
 	CL_ShutdownVMs();
 
@@ -4659,6 +4698,10 @@ void CL_GetPing( int n, char *buf, int buflen, int *pingtime )
 	int		time;
 	int		maxPing;
 
+	if ( !buf || buflen <= 0 || !pingtime ) {
+		return;
+	}
+
 	if (n < 0 || n >= MAX_PINGREQUESTS || !cl_pinglist[n].adr.port)
 	{
 		// empty or invalid slot
@@ -4696,6 +4739,10 @@ CL_GetPingInfo
 */
 void CL_GetPingInfo( int n, char *buf, int buflen )
 {
+	if ( !buf || buflen <= 0 ) {
+		return;
+	}
+
 	if (n < 0 || n >= MAX_PINGREQUESTS || !cl_pinglist[n].adr.port)
 	{
 		// empty or invalid slot

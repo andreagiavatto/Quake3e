@@ -32,6 +32,10 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #endif
 #endif
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 #include "../client/client.h"
 #include "../renderercommon/tr_public.h"
 #include "sdl_glw.h"
@@ -73,6 +77,12 @@ void GLimp_Shutdown( qboolean unloadDLL )
 		} else {
 			SDL_ShowCursor( SDL_TRUE );
 		}
+	}
+
+	if ( SDL_glContext ) {
+		SDL_GL_MakeCurrent( SDL_window, NULL );
+		SDL_GL_DeleteContext( SDL_glContext );
+		SDL_glContext = NULL;
 	}
 
 	if ( SDL_window ) {
@@ -264,6 +274,7 @@ static int GLW_SetMode( int mode, const char *modeFS, qboolean fullscreen, qbool
 	// Destroy existing state if it exists
 	if ( SDL_glContext != NULL )
 	{
+		SDL_GL_MakeCurrent( SDL_window, NULL );
 		SDL_GL_DeleteContext( SDL_glContext );
 		SDL_glContext = NULL;
 	}
@@ -292,7 +303,12 @@ static int GLW_SetMode( int mode, const char *modeFS, qboolean fullscreen, qbool
 		flags |= SDL_WINDOW_BORDERLESS;
 	}
 
-	//flags |= SDL_WINDOW_ALLOW_HIGHDPI;
+#ifdef MACOS_X
+	if ( fullscreen && ( !modeFS || !modeFS[0] || strcmp( modeFS, "-2" ) == 0 ) )
+	{
+		flags |= SDL_WINDOW_ALLOW_HIGHDPI;
+	}
+#endif
 
 	colorBits = r_colorbits->value;
 
@@ -427,7 +443,11 @@ static int GLW_SetMode( int mode, const char *modeFS, qboolean fullscreen, qbool
 			{
 				case 16: mode.format = SDL_PIXELFORMAT_RGB565; break;
 				case 24: mode.format = SDL_PIXELFORMAT_RGB24;  break;
-				default: Com_DPrintf( "testColorBits is %d, can't fullscreen\n", testColorBits ); continue;
+				default:
+					Com_DPrintf( "testColorBits is %d, can't fullscreen\n", testColorBits );
+					SDL_DestroyWindow( SDL_window );
+					SDL_window = NULL;
+					continue;
 			}
 
 			mode.w = config->vidWidth;
@@ -438,6 +458,8 @@ static int GLW_SetMode( int mode, const char *modeFS, qboolean fullscreen, qbool
 			if ( SDL_SetWindowDisplayMode( SDL_window, &mode ) < 0 )
 			{
 				Com_DPrintf( "SDL_SetWindowDisplayMode failed: %s\n", SDL_GetError( ) );
+				SDL_DestroyWindow( SDL_window );
+				SDL_window = NULL;
 				continue;
 			}
 
@@ -488,6 +510,19 @@ static int GLW_SetMode( int mode, const char *modeFS, qboolean fullscreen, qbool
 		Com_Printf( "Using %d color bits, %d depth, %d stencil display.\n",	config->colorBits, config->depthBits, config->stencilBits );
 
 		break;
+	}
+
+#ifdef USE_VULKAN_API
+	if ( !vulkan && !SDL_glContext )
+#else
+	if ( !SDL_glContext )
+#endif
+	{
+		if ( SDL_window )
+		{
+			SDL_DestroyWindow( SDL_window );
+			SDL_window = NULL;
+		}
 	}
 
 	if ( SDL_window )

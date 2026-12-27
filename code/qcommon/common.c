@@ -185,6 +185,11 @@ void FORMAT_PRINTF(1, 2) QDECL Com_Printf( const char *fmt, ... ) {
 	va_start( argptr, fmt );
 	len = Q_vsnprintf( msg, sizeof( msg ), fmt, argptr );
 	va_end( argptr );
+	if ( len < 0 ) {
+		len = 0;
+	} else if ( len >= (int)sizeof( msg ) ) {
+		len = sizeof( msg ) - 1;
+	}
 
 	if ( rd_buffer && !rd_flushing ) {
 		if ( len + (int)strlen( rd_buffer ) > ( rd_buffersize - 1 ) ) {
@@ -721,7 +726,7 @@ int Com_Filter( const char *filter, const char *name )
 	while(*filter) {
 		if (*filter == '*') {
 			filter++;
-			for (i = 0; *filter; i++) {
+			for (i = 0; *filter && i < (int)sizeof( buf ) - 1; i++) {
 				if (*filter == '*' || *filter == '?')
 					break;
 				buf[i] = *filter;
@@ -736,6 +741,8 @@ int Com_Filter( const char *filter, const char *name )
 			}
 		}
 		else if (*filter == '?') {
+			if ( *name == '\0' )
+				return qfalse;
 			filter++;
 			name++;
 		}
@@ -743,6 +750,8 @@ int Com_Filter( const char *filter, const char *name )
 			filter++;
 		}
 		else if (*filter == '[') {
+			if ( *name == '\0' )
+				return qfalse;
 			filter++;
 			found = qfalse;
 			while(*filter && !found) {
@@ -764,7 +773,7 @@ int Com_Filter( const char *filter, const char *name )
 				if (*filter == ']' && *(filter+1) != ']') break;
 				filter++;
 			}
-			filter++;
+			if (*filter) filter++;
 			name++;
 		}
 		else {
@@ -1775,6 +1784,11 @@ Goals:
   permanent allocations to the other side.  Permanent allocations should be
   kept on the side that has the current greatest wasted highwater mark.
 
+  ec-: We behave more deterministic now with explicit preference: low for client,
+  high for server data - which allows us to get more predictable data location.
+  We use this _at least_ to avoid redundant CM + BSP file loads on the client side.
+  Original intention was to minimize paging/dTLB missess (?) which is neglible
+  comparing to IO/unzipping savings on the client side.
 ==============================================================================
 */
 
@@ -1792,6 +1806,7 @@ typedef struct {
 	int		permanent;
 	int		temp;
 	int		tempHighwater;
+	const char *name;
 } hunkUsed_t;
 
 typedef struct hunkblock_s {
@@ -2186,7 +2201,15 @@ static void Com_InitHunkMemory( void ) {
 
 	// cacheline align
 	s_hunkData = PADP( s_hunkData, 64 );
-	Hunk_Clear();
+	Com_Memset( &hunk_low, 0x0, sizeof( hunk_low ) );
+	Com_Memset( &hunk_high, 0x0, sizeof( hunk_high ) );
+	hunk_low.name = "low";
+	hunk_high.name = "high";
+	hunk_permanent = &hunk_low;
+	hunk_temp = &hunk_high;
+#ifdef HUNK_DEBUG
+	hunkblocks = NULL;
+#endif
 
 	Cmd_AddCommand( "meminfo", Com_Meminfo_f );
 #ifdef ZONE_DEBUG
@@ -2221,9 +2244,13 @@ Hunk_SetMark
 The server calls this after the level and game VM have been loaded
 ===================
 */
-void Hunk_SetMark( void ) {
-	hunk_low.mark = hunk_low.permanent;
-	hunk_high.mark = hunk_high.permanent;
+void Hunk_SetMark( ha_pref preference )
+{
+	if ( preference == h_low ) {
+		hunk_low.mark = hunk_low.permanent;
+	} else {
+		hunk_high.mark = hunk_high.permanent;
+	}
 }
 
 
@@ -2234,9 +2261,17 @@ Hunk_ClearToMark
 The client calls this before starting a vid_restart or snd_restart
 =================
 */
-void Hunk_ClearToMark( void ) {
-	hunk_low.permanent = hunk_low.temp = hunk_low.mark;
-	hunk_high.permanent = hunk_high.temp = hunk_high.mark;
+void Hunk_ClearToMark( ha_pref preference )
+{
+	hunkUsed_t *hunk;
+
+	if ( preference == h_low ) {
+		hunk = &hunk_low;
+	} else {
+		hunk = &hunk_high;
+	}
+
+	hunk->permanent = hunk->temp = hunk->mark;
 }
 
 
@@ -2245,16 +2280,27 @@ void Hunk_ClearToMark( void ) {
 Hunk_CheckMark
 =================
 */
-qboolean Hunk_CheckMark( void ) {
-	if( hunk_low.mark || hunk_high.mark ) {
+qboolean Hunk_CheckMark( ha_pref preference )
+{
+	hunkUsed_t *hunk;
+	if ( preference == h_low ) {
+		hunk = &hunk_low;
+	} else {
+		hunk = &hunk_high;
+	}
+
+	if( hunk->mark != 0  ) {
 		return qtrue;
 	}
+
 	return qfalse;
 }
+
 
 void CL_ShutdownCGame( void );
 void CL_ShutdownUI( void );
 void SV_ShutdownGameProgs( void );
+
 
 /*
 =================
@@ -2263,52 +2309,63 @@ Hunk_Clear
 The server calls this before shutting down or loading a new map
 =================
 */
-void Hunk_Clear( void ) {
+void Hunk_Clear( ha_pref preference )
+{
+	hunkUsed_t *hunk;
 
-#ifndef DEDICATED
-	CL_ShutdownCGame();
-	CL_ShutdownUI();
-#endif
-	SV_ShutdownGameProgs();
-#ifndef DEDICATED
-	CIN_CloseAllVideos();
-#endif
-	hunk_low.mark = 0;
-	hunk_low.permanent = 0;
-	hunk_low.temp = 0;
-	hunk_low.tempHighwater = 0;
+	if ( preference == h_low ) {
+		hunk = &hunk_low;
+	} else {
+		hunk = &hunk_high;
+	}
 
-	hunk_high.mark = 0;
-	hunk_high.permanent = 0;
-	hunk_high.temp = 0;
-	hunk_high.tempHighwater = 0;
+	if ( hunk->temp > hunk->permanent ) {
+		Com_Printf( S_COLOR_WARNING "Hunk_Clear(%s): non-zero temp %i\n", hunk->name, hunk->temp );
+	}
 
-	hunk_permanent = &hunk_low;
-	hunk_temp = &hunk_high;
-
-	Com_Printf( "Hunk_Clear: reset the hunk ok\n" );
-	VM_Clear();
-#ifdef HUNK_DEBUG
-	hunkblocks = NULL;
-#endif
+	hunk->mark = 0;
+	hunk->permanent = 0;
+	hunk->temp = 0;
+	hunk->tempHighwater = 0;
 }
 
 
 static void Hunk_SwapBanks( void ) {
-	hunkUsed_t	*swap;
-
 	// can't swap banks if there is any temp already allocated
 	if ( hunk_temp->temp != hunk_temp->permanent ) {
-		return;
-	}
-
-	// if we have a larger highwater mark on this side, start making
-	// our permanent allocations here and use the other side for temp
-	if ( hunk_temp->tempHighwater - hunk_temp->permanent >
-		hunk_permanent->tempHighwater - hunk_permanent->permanent ) {
-		swap = hunk_temp;
+		// we have hard preference so this is an error now
+		Com_Error( ERR_DROP, "can't swap banks" );
+	} else {
+		// original code seems to select most recently touched/paged allocation for permanent storage
+		// we just stick to our preference for predictable allocation
+		hunkUsed_t *swap = hunk_temp;
 		hunk_temp = hunk_permanent;
 		hunk_permanent = swap;
+	}
+}
+
+
+/*
+=================
+Hunk_AllocPreference
+
+Set preference for h_current allocations
+=================
+*/
+void Hunk_AllocPreference( ha_pref preference )
+{
+	if ( preference == h_current ) {
+		// Com_Error( ERR_DROP, "invalid preference" );
+	} else {
+		if ( preference == h_low ) {
+			if ( hunk_permanent != &hunk_low ) {
+				Hunk_SwapBanks();
+			}
+		} else {
+			if ( hunk_permanent != &hunk_high ) {
+				Hunk_SwapBanks();
+			}
+		}
 	}
 }
 
@@ -2327,8 +2384,7 @@ void *Hunk_Alloc( size_t size, ha_pref preference ) {
 #endif
 	void	*buf;
 
-	if ( s_hunkData == NULL)
-	{
+	if ( s_hunkData == NULL ) {
 		Com_Error( ERR_FATAL, "Hunk_Alloc: Hunk memory system not initialized" );
 	}
 
@@ -2336,15 +2392,20 @@ void *Hunk_Alloc( size_t size, ha_pref preference ) {
 		Com_Error( ERR_FATAL, "Hunk_Alloc: %"PRIz"u > INT_MAX", size );
 	}
 
-	// can't do preference if there is any temp allocated
-	if (preference == h_dontcare || hunk_temp->temp != hunk_temp->permanent) {
-		Hunk_SwapBanks();
-	} else {
-		if (preference == h_low && hunk_permanent != &hunk_low) {
-			Hunk_SwapBanks();
-		} else if (preference == h_high && hunk_permanent != &hunk_high) {
-			Hunk_SwapBanks();
-		}
+	switch ( preference ) {
+		case h_low:
+			if ( hunk_permanent != &hunk_low ) {
+				Hunk_SwapBanks();
+			}
+			break;
+		case h_high:
+			if ( hunk_permanent != &hunk_high ) {
+				Hunk_SwapBanks();
+			}
+			break;
+		default:
+			// h_current
+			break;
 	}
 
 #ifdef HUNK_DEBUG
@@ -2421,8 +2482,6 @@ void *Hunk_AllocateTempMemory( size_t size ) {
 		Com_Error( ERR_FATAL, "Hunk_AllocateTempMemory: %"PRIz"u > INT_MAX", size );
 	}
 
-	Hunk_SwapBanks();
-
 	size = PAD(size, sizeof(intptr_t)) + sizeof( hunkHeader_t );
 
 	if ( hunk_temp->temp + hunk_permanent->permanent + size > s_hunkTotal ) {
@@ -2449,6 +2508,37 @@ void *Hunk_AllocateTempMemory( size_t size ) {
 
 	// don't bother clearing, because we are going to load a file over it
 	return buf;
+}
+
+
+/*
+==================
+Hunk_GetTempMemory
+==================
+*/
+int Hunk_GetTempMemory( void **buf )
+{
+	if ( hunk_temp == &hunk_high ) {
+		const int size = hunk_high.temp - hunk_high.permanent;
+		if ( size > 0 ) {
+			hunkHeader_t *hdr = (hunkHeader_t *)(s_hunkData + s_hunkTotal - hunk_high.temp);
+			if ( hdr->magic != HUNK_MAGIC )
+				Com_Error( ERR_DROP, "incorrect hunk_high magic" );
+			*buf = (void *)(hdr + 1);
+			return hdr->size;
+		}
+	} else {
+		const int size = hunk_low.temp - hunk_low.permanent;
+		if ( size > 0 ) {
+			hunkHeader_t* hdr = (hunkHeader_t*)(s_hunkData + hunk_low.permanent);
+			if ( hdr->magic != HUNK_MAGIC )
+				Com_Error( ERR_DROP, "incorrect hunk_low magic" );
+			*buf = (void*)(hdr + 1);
+			return hdr->size;
+		}
+	}
+	*buf = NULL;
+	return 0;
 }
 
 
@@ -2509,6 +2599,62 @@ void Hunk_ClearTempMemory( void ) {
 		hunk_temp->temp = hunk_temp->permanent;
 	}
 }
+
+
+/*
+=================
+Hunk_MoveTempMemory
+
+Move current hunk temp allocation () to preferred zone (low/high).
+If alloction is already at desired zone - do nothing.
+Return pointer to moved data.
+Return NULL if there is no temp allocation.
+=================
+*/
+void *Hunk_MoveTempMemory( ha_pref preference ) {
+	int size;
+
+	if ( s_hunkData == NULL || preference == h_current ) {
+		return NULL;
+	}
+
+	size = hunk_temp->temp - hunk_temp->permanent;
+	if ( size <= 0 ) {
+		return NULL;
+	}
+
+	if ( preference == h_low ) {
+		byte *dst = s_hunkData + hunk_low.permanent;
+		if ( hunk_temp == &hunk_high ) {
+			byte *src = s_hunkData + s_hunkTotal - hunk_high.temp;
+			memmove( dst, src, size ); // could overlap so no memcpy
+			hunk_temp->temp = hunk_temp->permanent; // reset temp mark
+			hunk_temp->tempHighwater = 0;
+			hunk_permanent->temp += size;
+			if ( hunk_permanent->temp > hunk_permanent->tempHighwater ) {
+				hunk_permanent->tempHighwater = hunk_permanent->temp;
+			}
+		}
+		return dst;
+	} else {
+		byte *dest = s_hunkData + s_hunkTotal - hunk_high.temp;
+		if ( hunk_temp == &hunk_low ) {
+			byte *src = s_hunkData + hunk_low.permanent;
+			dest -= size;
+			memmove( dest, src, size ); // could overlap so no memcpy
+			hunk_temp->temp = hunk_temp->permanent; // reset temp mark
+			hunk_temp->tempHighwater = 0;
+			hunk_permanent->temp += size;
+			if ( hunk_permanent->temp > hunk_permanent->tempHighwater ) {
+				hunk_permanent->tempHighwater = hunk_permanent->temp;
+			}
+		}
+		return dest;
+	}
+
+	return NULL;
+}
+
 
 /*
 ===================================================================
@@ -3028,7 +3174,6 @@ void Com_GameRestart( int checksumFeed, qboolean clientRestart )
 		{
 			CL_Disconnect( qfalse );
 			CL_ShutdownAll();
-			CL_ClearMemory(); // Hunk_Clear(); // -EC-
 		}
 #endif
 
@@ -3039,6 +3184,7 @@ void Com_GameRestart( int checksumFeed, qboolean clientRestart )
 		// Reset console command history
 		Con_ResetHistory();
 
+		Com_Shutdown();
 		// Shutdown FS early so Cvar_Restart will not reset old game cvars
 		FS_Shutdown( qtrue );
 
@@ -3672,6 +3818,7 @@ static int hex_code( const int code ) {
 
 static const char *parseAffinityMask( const char *str, uint64_t *outv, int level ) {
 	uint64_t v, mask = 0;
+	int hex;
 
 	while ( *str != '\0' ) {
 		if ( *str == 'A' || *str == 'a' ) {
@@ -3689,8 +3836,8 @@ static const char *parseAffinityMask( const char *str, uint64_t *outv, int level
 			++str;
 			continue;
 		}
-		else if ( *str == '0' && (str[1] == 'x' || str[1] == 'X') && (v = hex_code( str[2] )) >= 0 ) {
-			int hex;
+		else if ( *str == '0' && (str[1] == 'x' || str[1] == 'X') && (hex = hex_code( str[2] )) >= 0 ) {
+			v = hex;
 			str += 3; // 0xH
 			while ( (hex = hex_code( *str )) >= 0 ) {
 				v = v * 16 + hex;
@@ -3710,8 +3857,9 @@ static const char *parseAffinityMask( const char *str, uint64_t *outv, int level
 
 		if ( level == 0 ) {
 			while ( *str == '+' || *str == '-' ) {
+				const char op = *str;
 				str = parseAffinityMask( str + 1, &v, level + 1 );
-				switch ( *str ) {
+				switch ( op ) {
 					case '+': mask |= v; break;
 					case '-': mask &= ~v; break;
 					default: str = ""; break;
@@ -4409,18 +4557,17 @@ void Com_Frame( qboolean noDelay ) {
 		if ( !com_dedicated->integer ) {
 			SV_Shutdown( "dedicated set to 0" );
 			SV_RemoveDedicatedCommands();
-#ifndef DEDICATED
-			CL_Init();
-#endif
+#ifdef DEDICATED
 			Sys_ShowConsole( com_viewlog->integer, qfalse );
-#ifndef DEDICATED
+#else
+			CL_Init();
+			Sys_ShowConsole( com_viewlog->integer, qfalse );
 			gw_minimized = qfalse;
 			CL_StartHunkUsers();
 #endif
 		} else {
 #ifndef DEDICATED
 			CL_Shutdown( "", qfalse );
-			CL_ClearMemory();
 #endif
 			Sys_ShowConsole( 1, qtrue );
 			SV_AddDedicatedCommands();
@@ -4816,13 +4963,16 @@ void Field_CompleteCommand( const char *cmd, qboolean doCommands, qboolean doCva
 	completionArgument = Cmd_Argc();
 
 	// If there is trailing whitespace on the cmd
-	if( *( cmd + strlen( cmd ) - 1 ) == ' ' )
 	{
-		completionString = "";
-		completionArgument++;
+		size_t cmdLen = strlen( cmd );
+		if ( cmdLen > 0 && cmd[ cmdLen - 1 ] == ' ' )
+		{
+			completionString = "";
+			completionArgument++;
+		}
+		else
+			completionString = Cmd_Argv( completionArgument - 1 );
 	}
-	else
-		completionString = Cmd_Argv( completionArgument - 1 );
 
 #ifndef DEDICATED
 	// Unconditionally add a '\' to the start of the buffer
